@@ -1,0 +1,225 @@
+namespace jotfmt
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+/// True when `text` is an RFC 3339 date, time, or date-time as TOML writes it.
+pub fn looks_like_datetime(text: str) -> bool {
+    let n = text.len()
+    if n < 8 { return false }
+    let date = n >= 10 && is_digit(text.byte(0)) && is_digit(text.byte(1)) && is_digit(text.byte(2)) && is_digit(text.byte(3)) && text.byte(4) == 45 && is_digit(text.byte(5)) && is_digit(text.byte(6)) && text.byte(7) == 45 && is_digit(text.byte(8)) && is_digit(text.byte(9))
+    if date && n == 10 { return true }
+    let time_only = is_digit(text.byte(0)) && is_digit(text.byte(1)) && text.byte(2) == 58 && is_digit(text.byte(3)) && is_digit(text.byte(4))
+    let start: u64 = if date {
+        if n < 16 { return false }
+        let sep = text.byte(10)
+        if sep != 84 && sep != 116 && sep != 32 { return false }
+        11
+    } else if time_only {
+        0
+    } else {
+        return false
+    }
+    if start + 5 > n { return false }
+    if !(is_digit(text.byte(start)) && is_digit(text.byte(start + 1)) && text.byte(start + 2) == 58 && is_digit(text.byte(start + 3)) && is_digit(text.byte(start + 4))) { return false }
+    // the rest must be seconds, fraction, and offset characters only
+    for i in (start + 5)..n {
+        let b = text.byte(i)
+        if !(is_digit(b) || b == 58 || b == 46 || b == 90 || b == 122 || b == 43 || b == 45) { return false }
+    }
+    true
+}
+
+fn child_path(path: str, key: str) -> str {
+    let bare = key.len() > 0 && toml.is_valid_bare_key(key)
+    if bare { "${path}.${key}" } else { "${path}.${toml.format_toml_string(key)}" }
+}
+
+fn index_path(path: str, i: u64) -> str { "${path}[${i}]" }
+
+fn is_container(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } | .List { .. } => true,
+        _ => false,
+    }
+}
+
+fn all_objects(items: buf<std.json.Value>) -> bool {
+    if items.len() == 0 { return false }
+    for i in 0..items.len() {
+        match items[i] {
+            .Object { .. } => {},
+            _ => { return false },
+        }
+    }
+    true
+}
+
+/// Writes a JSON scalar (or inline array) as a TOML value.
+fn write_toml_value(v: std.json.Value, path: str, mut out: std.bytes.Bytes) fails { ConvertError } {
+    match v {
+        .Null => { fail ConvertError { path: path.clone(), msg: "null has no TOML equivalent" } },
+        .Bool { value } => { out.push_str(if value { "true" } else { "false" }) },
+        .Number { value } => {
+            let t = value.text
+            let float = t.contains(".") || t.contains("e") || t.contains("E")
+            if float {
+                out.push_str(t)
+            } else {
+                try {
+                    let _ = std.text.parse_i64(t)?
+                    out.push_str(t)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        fail ConvertError { path: path.clone(), msg: "integer ${t} is outside TOML's 64-bit signed range" }
+                    },
+                }
+            }
+        },
+        .Str { value } => {
+            if looks_like_datetime(value) {
+                // keep date-looking strings quoted only if TOML would reject them
+                let probe = "x = ${value}"
+                let valid = try { toml.check(probe)?; true } catch { toml.Error { .. } => false }
+                if valid {
+                    out.push_str(value)
+                } else {
+                    toml.write_toml_basic_str(mut out, value)
+                }
+            } else {
+                toml.write_toml_basic_str(mut out, value)
+            }
+        },
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_toml_value(items[i].clone(), index_path(path, i), mut out)?
+            }
+            out.push_str("]")
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push_str("{}")
+            } else {
+                out.push_str("{ ")
+                for i in 0..keys.len() {
+                    if i > 0 { out.push_str(", ") }
+                    toml.write_toml_key_seg(mut out, keys[i])
+                    out.push_str(" = ")
+                    write_toml_value(values[i].clone(), child_path(path, keys[i]), mut out)?
+                }
+                out.push_str(" }")
+            }
+        },
+    }
+}
+
+fn is_table_like(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        .List { items } => all_objects(items),
+        _ => false,
+    }
+}
+
+fn check_duplicate_keys(keys: buf<str>, path: str) fails { ConvertError } {
+    for i in 0..keys.len() {
+        for j in 0..i {
+            if keys[i] == keys[j] {
+                fail ConvertError { path: child_path(path, keys[i]), msg: "duplicate key cannot be written as TOML" }
+            }
+        }
+    }
+}
+
+fn header_path(path: str) -> str {
+    // "$" is the root marker; children are ".key" or "[0]"
+    if path.starts_with("$.") { path[2..path.len()].clone() } else if path.starts_with("$") { path[1..path.len()].clone() } else { path.clone() }
+}
+
+fn write_table_body(keys: buf<str>, values: buf<std.json.Value>, path: str, depth: u64, mut out: std.bytes.Bytes) fails { ConvertError } {
+    check_duplicate_keys(keys, path)?
+    // direct values first
+    for i in 0..keys.len() {
+        if !is_table_like(values[i]) {
+            toml.write_toml_key_seg(mut out, keys[i])
+            out.push_str(" = ")
+            write_toml_value(values[i].clone(), child_path(path, keys[i]), mut out)?
+            out.push_str("\n")
+        }
+    }
+    // then nested tables and arrays of tables
+    for i in 0..keys.len() {
+        let cp = child_path(path, keys[i])
+        match values[i] {
+            .Object { keys: ck, values: cv } => {
+                if out.len() > 0 && depth >= 0 { out.push_str("\n") }
+                out.push_str("[${header_path(cp)}]\n")
+                write_table_body(ck, cv, cp, depth + 1, mut out)?
+            },
+            .List { items } => {
+                if all_objects(items) {
+                    for j in 0..items.len() {
+                        match items[j] {
+                            .Object { keys: ck, values: cv } => {
+                                out.push_str("\n[[${header_path(cp)}]]\n")
+                                write_table_body(ck, cv, index_path(cp, j), depth + 1, mut out)?
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Converts a JSON document to TOML. The root must be an object and must not contain null.
+pub fn json_to_toml(v: std.json.Value) -> str fails { ConvertError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    match v {
+        .Object { keys, values } => { write_table_body(keys, values, "$", 0, mut out)? },
+        _ => { fail ConvertError { path: "$", msg: "TOML documents must be a table, so the JSON root must be an object" } },
+    }
+    // drop a leading blank line if the document starts with a table header
+    let text = out.to_str()?
+    if text.starts_with("\n") { text[1..text.len()].clone() } else { text }
+}
+
+/// Converts a parsed TOML document to a JSON value (date-times become strings).
+pub fn toml_to_json(v: toml.Value) -> std.json.Value {
+    match v {
+        .Str { v: s } => .Str { value: s.clone() },
+        .Int { v: n } => .Number { value: std.json.Number { text: "${n}" } },
+        .Float { v: f } => {
+            if is_nonfinite(f) { .Str { value: float_text(f) } } else { .Number { value: std.json.Number { text: float_text(f) } } }
+        },
+        .Bool { v: b } => .Bool { value: b },
+        .DateTime { raw, .. } => .Str { value: raw.clone() },
+        .Array { items } => {
+            let list = std.buf.new<std.json.Value>()
+            for it in items { list.push(toml_to_json(it)) }
+            .List { items: list }
+        },
+        .Table { entries } => {
+            let ks = std.buf.new<str>()
+            let vs = std.buf.new<std.json.Value>()
+            for e in entries {
+                ks.push(e.key.clone())
+                vs.push(toml_to_json(e.value))
+            }
+            .Object { keys: ks, values: vs }
+        },
+    }
+}
+
+fn float_text(f: f64) -> str {
+    // JSON has no infinity or NaN; TOML's plain JSON mapping writes them as strings.
+    if f != f { return "nan" }
+    if f > 1.7976931348623157e308 { return "inf" }
+    if f < -1.7976931348623157e308 { return "-inf" }
+    "${f}"
+}
+
+fn is_nonfinite(f: f64) -> bool { f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308 }

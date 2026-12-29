@@ -1,0 +1,19 @@
+# Demo service configuration
+title = "demo service"   # shown in logs
+
+[server]
+host="0.0.0.0"
+port   = 8080
+tls = true
+
+[server.limits]
+max_connections = 512
+timeout_s = 30
+
+[[route]]
+path = "/"
+methods = ["GET"]
+
+[[route]]
+path = "/health"
+methods = ["GET", "HEAD"]

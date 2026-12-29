@@ -1,0 +1,11 @@
+name = "demo-app"
+version = "1.2.0"
+private = true
+keywords = ["blood", "cli"]
+
+[scripts]
+test = "blood test"
+build = "blood build"
+
+[engines]
+blood = ">=0.0.26"

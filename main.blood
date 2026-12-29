@@ -1,0 +1,335 @@
+namespace jotfmt
+
+pub const VERSION: str = "jotfmt 0.1.0"
+
+pub const USAGE: str = "usage: jotfmt [OPTIONS] [FILE...]\n\nFormat, validate and convert JSON and TOML. Reads standard input when no FILE is given or FILE is -.\n\nOptions:\n  -f, --from json|toml|auto   input format (default: by extension, else auto-detect)\n  -t, --to json|toml          output format (default: same as input)\n  -c, --check                 validate only; print line:col diagnostics, write nothing\n      --check-formatted       exit 1 if any input is not already formatted\n  -m, --minify                compact JSON output\n      --indent N              JSON indent width, 0-16 (default 2)\n      --tabs                  indent JSON with tabs\n      --sort-keys             sort object keys (JSON) or table keys (TOML)\n  -i, --in-place              rewrite each FILE with the result\n      --toml 1.0|1.1          TOML spec version to accept (default 1.1)\n  -h, --help                  show this help\n  -V, --version               show version\n\nExit codes: 0 ok, 1 invalid input or not formatted, 2 usage or I/O error.\n"
+
+@derive(Copy, std.Eq)
+pub enum Fmt {
+    Json,
+    Toml,
+    Auto,
+}
+
+pub struct Options {
+    pub from: Fmt
+    pub to: Option<Fmt>
+    pub check: bool
+    pub check_formatted: bool
+    pub in_place: bool
+    pub style: JsonStyle
+    pub spec: toml.Spec
+    pub files: Vec<str>
+}
+
+pub struct Fault {
+    pub msg: str
+    pub code: u8
+}
+
+fn parse_fmt(s: str) -> Option<Fmt> {
+    if s == "json" { .Some(.Json) } else if s == "toml" { .Some(.Toml) } else if s == "auto" { .Some(.Auto) } else { .None }
+}
+
+/// Parses command-line arguments. Returns `.None` when help or version was printed by the caller via the returned flag.
+pub fn parse_args(args: Vec<str>) -> Result<Options, Fault> {
+    let o = Options { from: .Auto, to: .None, check: false, check_formatted: false, in_place: false, style: JsonStyle {}, spec: .V1_1, files: [] }
+    let i = 0
+    let only_files = false
+    while i < args.len() {
+        let a = args[i]
+        if only_files || !a.starts_with("-") || a == "-" {
+            o.files.push(a.clone())
+        } else if a == "--" {
+            only_files = true
+        } else if a == "-c" || a == "--check" {
+            o.check = true
+        } else if a == "--check-formatted" {
+            o.check_formatted = true
+        } else if a == "-m" || a == "--minify" || a == "--compact" {
+            o.style.minify = true
+        } else if a == "--tabs" {
+            o.style.tabs = true
+        } else if a == "--sort-keys" {
+            o.style.sort_keys = true
+        } else if a == "-i" || a == "--in-place" {
+            o.in_place = true
+        } else if a == "-f" || a == "--from" || a.starts_with("--from=") {
+            let v = if a.starts_with("--from=") { a[7..a.len()].clone() } else {
+                i += 1
+                if i >= args.len() { return .Err(Fault { msg: "${a} needs a value (json, toml or auto)", code: 2 }) }
+                args[i].clone()
+            }
+            match parse_fmt(v) {
+                .Some(f) => { o.from = f },
+                .None => { return .Err(Fault { msg: "unknown input format '${v}' (use json, toml or auto)", code: 2 }) },
+            }
+        } else if a == "-t" || a == "--to" || a.starts_with("--to=") {
+            let v = if a.starts_with("--to=") { a[5..a.len()].clone() } else {
+                i += 1
+                if i >= args.len() { return .Err(Fault { msg: "${a} needs a value (json or toml)", code: 2 }) }
+                args[i].clone()
+            }
+            match parse_fmt(v) {
+                .Some(.Auto) | .None => { return .Err(Fault { msg: "unknown output format '${v}' (use json or toml)", code: 2 }) },
+                .Some(f) => { o.to = .Some(f) },
+            }
+        } else if a == "--indent" || a.starts_with("--indent=") {
+            let v = if a.starts_with("--indent=") { a[9..a.len()].clone() } else {
+                i += 1
+                if i >= args.len() { return .Err(Fault { msg: "--indent needs a number", code: 2 }) }
+                args[i].clone()
+            }
+            let n = try { std.text.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .Err(Fault { msg: "bad --indent value '${v}'", code: 2 }) } }
+            if n > 16 { return .Err(Fault { msg: "--indent must be between 0 and 16", code: 2 }) }
+            o.style.indent = n
+        } else if a == "--toml" || a.starts_with("--toml=") {
+            let v = if a.starts_with("--toml=") { a[7..a.len()].clone() } else {
+                i += 1
+                if i >= args.len() { return .Err(Fault { msg: "--toml needs 1.0 or 1.1", code: 2 }) }
+                args[i].clone()
+            }
+            if v == "1.0" { o.spec = .V1_0 } else if v == "1.1" { o.spec = .V1_1 } else { return .Err(Fault { msg: "--toml must be 1.0 or 1.1", code: 2 }) }
+        } else {
+            return .Err(Fault { msg: "unknown option '${a}'", code: 2 })
+        }
+        i += 1
+    }
+    .Ok(o)
+}
+
+/// Result of processing one input.
+pub struct Outcome {
+    pub output: str
+    pub ok: bool
+    pub message: str
+}
+
+fn ext_format(name: str) -> Fmt {
+    let lower = name.clone()
+    if lower.ends_with(".json") { .Json } else if lower.ends_with(".toml") { .Toml } else { .Auto }
+}
+
+/// Guesses the format from the content: JSON if it parses as JSON, otherwise TOML.
+pub fn sniff(text: str) -> Fmt {
+    let s = text.trim()
+    if s.len() == 0 { return .Toml }
+    let b = s.byte(0)
+    let json_start = b == 123 || b == 91 || b == 34 || b == 45 || (b >= 48 && b <= 57) || b == 116 || b == 102 || b == 110
+    if json_start {
+        let json_ok = try { std.json.Value.parse(s)?; true } catch { std.json.Bad { .. } => false }
+        if json_ok { return .Json }
+        let toml_ok = try { toml.check(s)?; true } catch { toml.Error { .. } => false }
+        if toml_ok { return .Toml }
+        // neither parses: `[name]` and `[[name]]` headers are TOML, anything else starting like JSON is JSON
+        if b == 123 || b == 34 { return .Json }
+        if b == 91 { return if looks_like_toml_header(s) { .Toml } else { .Json } }
+        if b == 45 || (b >= 48 && b <= 57) {
+            // `1 = 2` or `1.x = 3` are TOML keys; a lone bad number is JSON
+            return if s.contains("=") { .Toml } else { .Json }
+        }
+        return .Json
+    }
+    .Toml
+}
+
+fn looks_like_toml_header(s: str) -> bool {
+    let i = 1u64
+    if s.len() > 1 && s.byte(1) == 91 { i = 2 }
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9) { i += 1 }
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    // `[1, 2` is a broken JSON array, while `[1]` as a TOML header is rare and `[1]` alone is JSON
+    if b >= 48 && b <= 57 {
+        let close = s.find("]") ?? s.len()
+        return !s[i..close].contains(",")
+    }
+    b == 34 || b == 39 || b == 95 || b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+fn json_error(name: str, text: str, e: std.json.Bad) -> str {
+    let bytes = std.bytes.of_str(text)
+    let loc = e.location(bytes)
+    "${name}:${loc.line}:${loc.column}: error: ${e.format_in(bytes)}"
+}
+
+fn toml_error(name: str, e: toml.Error) -> str {
+    "${name}:${e.line}:${e.col}: error: ${e.msg}"
+}
+
+/// Source line and a caret for a 1-based line and column.
+pub fn caret(text: str, line: u64, col: u64) -> str {
+    let lines = text.split("\n")
+    if line == 0 || line > lines.len() { return "" }
+    let src = lines[line - 1].replace("\t", " ")
+    let num = "${line}"
+    let gutter = std.text.repeat(" ", num.len())
+    let spaces = if col > 0 { col - 1 } else { 0 }
+    "${gutter} |\n${num} | ${src}\n${gutter} | ${std.text.repeat(" ", spaces)}^"
+}
+
+fn json_caret(text: str, e: std.json.Bad) -> str {
+    let loc = e.location(std.bytes.of_str(text))
+    caret(text, loc.line, loc.column)
+}
+
+fn with_caret(msg: str, c: str) -> str {
+    if c.len() == 0 { msg.clone() } else { "${msg}\n${c}" }
+}
+
+/// Processes one document. `name` is used in diagnostics.
+pub fn process(text: str, name: str, from: Fmt, o: Options) -> Outcome {
+    let kind = if from == .Auto { sniff(text) } else { from }
+    let target = o.to ?? kind
+    if kind == .Json {
+        let parsed: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(text)?) } catch { e => .Err(e) }
+        match parsed {
+            .Err(e) => {
+                let m = json_error(name, text, e)
+                Outcome { output: "", ok: false, message: with_caret(m, json_caret(text, e)) }
+            },
+            .Ok(v) => {
+                if o.check {
+                    return Outcome { output: "", ok: true, message: "${name}: ok (json)" }
+                }
+                let rendered: Result<str, ConvertError> = if target == .Toml {
+                    try { .Ok(json_to_toml(v)?) } catch {
+                        ConvertError { path, msg } => { return Outcome { output: "", ok: false, message: "${name}: error: cannot convert to TOML: ${msg} at ${path}" } },
+                        std.Malformed { .. } => { return Outcome { output: "", ok: false, message: "${name}: error: output is not valid UTF-8" } },
+                    }
+                } else {
+                    try { .Ok(render_json(v, o.style)?) } catch { std.Malformed { .. } => { return Outcome { output: "", ok: false, message: "${name}: error: output is not valid UTF-8" } } }
+                }
+                match rendered {
+                    .Ok(out) => Outcome { output: out, ok: true, message: "" },
+                    .Err(_) => Outcome { output: "", ok: false, message: "${name}: error" },
+                }
+            },
+        }
+    } else {
+        let parsed: Result<toml.Value, toml.Error> = try { .Ok(toml.parse_with(text, o.spec)?) } catch { e => .Err(e) }
+        match parsed {
+            .Err(e) => {
+                let m = toml_error(name, e)
+                Outcome { output: "", ok: false, message: with_caret(m, caret(text, e.line, e.col)) }
+            },
+            .Ok(v) => {
+                if o.check {
+                    return Outcome { output: "", ok: true, message: "${name}: ok (toml)" }
+                }
+                if target == .Json {
+                    let j = toml_to_json(v)
+                    try {
+                        Outcome { output: render_json(j, o.style)?, ok: true, message: "" }
+                    } catch {
+                        std.Malformed { .. } => Outcome { output: "", ok: false, message: "${name}: error: output is not valid UTF-8" },
+                    }
+                } else {
+                    let opts = toml.FmtOptions { indent: o.style.indent, sort_keys: o.style.sort_keys, spec: o.spec }
+                    try {
+                        let f = toml.format_with(text, opts)?
+                        let out = if f.ends_with("\n") || f.len() == 0 { f } else { "${f}\n" }
+                        Outcome { output: out, ok: true, message: "" }
+                    } catch {
+                        e => Outcome { output: "", ok: false, message: toml_error(name, e) },
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn read_input(name: str) -> str needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    let bytes = if name == "-" || name == "<stdin>" {
+        try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => { fail Fault { msg: "cannot read standard input", code: 2 } } }
+    } else {
+        try { std.bytes.Bytes.from_vec(std.sys.Fs.read(name)?) } catch { std.sys.IoError { .. } => { fail Fault { msg: "cannot read '${name}'", code: 2 } } }
+    }
+    try { bytes.to_str()? } catch { std.Malformed { .. } => { fail Fault { msg: "${name}: error: input is not valid UTF-8", code: 1 } } }
+}
+
+fn same_text(a: str, b: str) -> bool {
+    // ignore a missing final newline difference? No: formatted output always ends with a newline,
+    // and a file without one counts as not formatted.
+    a == b
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        try { std.sys.Stdio.write_out(USAGE)? } catch { std.sys.IoError { .. } => { return 2 } }
+        return 0
+    }
+    if args.len() > 0 && (args[0] == "-V" || args[0] == "--version") {
+        try { std.sys.Stdio.write_out("${VERSION}\n")? } catch { std.sys.IoError { .. } => { return 2 } }
+        return 0
+    }
+    let o = match parse_args(args) {
+        .Ok(o) => o,
+        .Err(f) => {
+            std.sys.Stdio.eprintln("jotfmt: ${f.msg}\nTry 'jotfmt --help'.")
+            return f.code
+        },
+    }
+    if o.in_place && o.check { std.sys.Stdio.eprintln("jotfmt: --in-place cannot be combined with --check"); return 2 }
+    if o.in_place && (o.files.len() == 0 || o.files.contains("-")) { std.sys.Stdio.eprintln("jotfmt: --in-place needs file names"); return 2 }
+    if o.in_place && o.to is .Some(t) {
+        // converting in place would change the file's format under its old extension; refuse
+        let _ = t
+        std.sys.Stdio.eprintln("jotfmt: --in-place cannot be combined with --to")
+        return 2
+    }
+    let files = if o.files.len() == 0 { let f: Vec<str> = ["-"]; f } else { o.files.clone() }
+    let many = files.len() > 1
+    let status = 0u8
+    for name in files {
+        let label = if name == "-" { "<stdin>" } else { name.clone() }
+        let read: Result<str, Fault> = try { Result.Ok(read_input(name)?) } catch { e => Result.Err(e) }
+        let text = match read {
+            .Ok(t) => t,
+            .Err(f) => {
+                std.sys.Stdio.eprintln("jotfmt: ${f.msg}")
+                if f.code > status { status = f.code }
+                if f.code == 2 { status = 2 }
+                continue
+            },
+        }
+        let from = if o.from != .Auto { o.from } else { let e = ext_format(name); e }
+        let r = process(text, label, from, o)
+        if !r.ok {
+            std.sys.Stdio.eprintln(r.message)
+            if status == 0 { status = 1 }
+            continue
+        }
+        if o.check {
+            try { std.sys.Stdio.write_out("${r.message}\n")? } catch { std.sys.IoError { .. } => { return 2 } }
+            continue
+        }
+        if o.check_formatted {
+            if same_text(text, r.output) {
+                continue
+            } else {
+                std.sys.Stdio.eprintln("${label}: not formatted")
+                if status == 0 { status = 1 }
+                continue
+            }
+        }
+        if o.in_place {
+            if !same_text(text, r.output) {
+                try { std.sys.write_text(name, r.output)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("jotfmt: cannot write '${name}'"); return 2 } }
+            }
+            continue
+        }
+        try {
+            if many { std.sys.Stdio.write_out("==> ${label} <==\n")? }
+            std.sys.Stdio.write_out(r.output)?
+        } catch { std.sys.IoError { .. } => { return 0 } }
+    }
+    if o.check_formatted && status == 0 && many {
+        // nothing
+    }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    run(std.os.args())
+}

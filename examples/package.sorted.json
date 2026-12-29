@@ -1,0 +1,16 @@
+{
+  "engines": {
+    "blood": ">=0.0.26"
+  },
+  "keywords": [
+    "blood",
+    "cli"
+  ],
+  "name": "demo-app",
+  "private": true,
+  "scripts": {
+    "build": "blood build",
+    "test": "blood test"
+  },
+  "version": "1.2.0"
+}

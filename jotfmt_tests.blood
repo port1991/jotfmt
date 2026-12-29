@@ -1,0 +1,164 @@
+namespace jotfmt
+
+fn opts() -> Options {
+    Options { from: .Auto, to: .None, check: false, check_formatted: false, in_place: false, style: JsonStyle {}, spec: .V1_1, files: [] }
+}
+
+test "pretty prints JSON with two-space indent" {
+    let v = std.json.Value.parse("{\"b\":1,\"a\":[1,2],\"e\":{},\"f\":[]}")?
+    assert render_json(v, JsonStyle {})? == "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ],\n  \"e\": {},\n  \"f\": []\n}\n"
+}
+
+test "minifies JSON and keeps number text" {
+    let v = std.json.Value.parse("{ \"x\": 1.50, \"y\": [1e3] }")?
+    assert render_json(v, JsonStyle { minify: true, ..JsonStyle {} })? == "{\"x\":1.50,\"y\":[1e3]}\n"
+}
+
+test "sorts object keys recursively" {
+    let v = std.json.Value.parse("{\"b\":{\"d\":1,\"c\":2},\"a\":0}")?
+    assert render_json(v, JsonStyle { sort_keys: true, minify: true, ..JsonStyle {} })? == "{\"a\":0,\"b\":{\"c\":2,\"d\":1}}\n"
+}
+
+test "indents with tabs" {
+    let v = std.json.Value.parse("[1]")?
+    assert render_json(v, JsonStyle { tabs: true, ..JsonStyle {} })? == "[\n\t1\n]\n"
+}
+
+test "indent width is configurable" {
+    let v = std.json.Value.parse("[1]")?
+    assert render_json(v, JsonStyle { indent: 4, ..JsonStyle {} })? == "[\n    1\n]\n"
+}
+
+test "escapes strings" {
+    let v = std.json.Value.parse("[\"a\\nb\", \"q\\\"\"]")?
+    assert render_json(v, JsonStyle { minify: true, ..JsonStyle {} })? == "[\"a\\nb\",\"q\\\"\"]\n"
+}
+
+test "converts JSON to TOML with tables and arrays of tables" {
+    let v = std.json.Value.parse("{\"title\":\"demo\",\"tags\":[\"a\"],\"server\":{\"port\":80},\"job\":[{\"n\":1},{\"n\":2}]}")?
+    assert json_to_toml(v)? == "title = \"demo\"\ntags = [\"a\"]\n\n[server]\nport = 80\n\n[[job]]\nn = 1\n\n[[job]]\nn = 2\n"
+}
+
+test "quotes keys that are not bare" {
+    let v = std.json.Value.parse("{\"x.y\":{\"z\":1},\"a b\":2}")?
+    assert json_to_toml(v)? == "\"a b\" = 2\n\n[\"x.y\"]\nz = 1\n"
+}
+
+test "writes date-time strings as TOML date-times" {
+    let v = std.json.Value.parse("{\"d\":\"1979-05-27T07:32:00Z\",\"s\":\"2020-13-01\"}")?
+    assert json_to_toml(v)? == "d = 1979-05-27T07:32:00Z\ns = \"2020-13-01\"\n"
+}
+
+test "rejects null, duplicate keys, array roots and big integers" {
+    let a = try { json_to_toml(std.json.Value.parse("{\"a\":null}")?)?; false } catch { ConvertError { path, .. } => path == "$.a", _ => ? }
+    assert a
+    let b = try { json_to_toml(std.json.Value.parse("{\"a\":1,\"a\":2}")?)?; false } catch { ConvertError { msg, .. } => msg.contains("duplicate"), _ => ? }
+    assert b
+    let c = try { json_to_toml(std.json.Value.parse("[1]")?)?; false } catch { ConvertError { path, .. } => path == "$", _ => ? }
+    assert c
+    let d = try { json_to_toml(std.json.Value.parse("{\"a\":[1,{\"b\":null}]}")?)?; false } catch { ConvertError { path, .. } => path == "$.a[1].b", _ => ? }
+    assert d
+    let e = try { json_to_toml(std.json.Value.parse("{\"n\":9223372036854775808}")?)?; false } catch { ConvertError { msg, .. } => msg.contains("64-bit"), _ => ? }
+    assert e
+}
+
+test "nested arrays of tables use dotted headers" {
+    let v = std.json.Value.parse("{\"a\":[{\"b\":[{\"c\":1}]}]}")?
+    assert json_to_toml(v)? == "[[a]]\n\n[[a[0].b]]\nc = 1\n"
+}
+
+test "converts TOML to JSON, date-times as strings" {
+    let t = toml.parse("a = 1979-05-27\n[s]\nx = 1.5\ny = [true]\n")?
+    let j = toml_to_json(t)
+    assert render_json(j, JsonStyle { minify: true, ..JsonStyle {} })? == "{\"a\":\"1979-05-27\",\"s\":{\"x\":1.5,\"y\":[true]}}\n"
+}
+
+test "non-finite TOML floats become JSON strings" {
+    let t = toml.parse("a = inf\nb = -inf\nc = nan\n")?
+    assert render_json(toml_to_json(t), JsonStyle { minify: true, ..JsonStyle {} })? == "{\"a\":\"inf\",\"b\":\"-inf\",\"c\":\"nan\"}\n"
+}
+
+test "detects date-time strings" {
+    assert looks_like_datetime("1979-05-27")
+    assert looks_like_datetime("07:32:00")
+    assert looks_like_datetime("1979-05-27 07:32:00-07:00")
+    assert !looks_like_datetime("hello")
+    assert !looks_like_datetime("12:00")
+    assert !looks_like_datetime("1979-05-27T")
+}
+
+test "sniffs JSON and TOML" {
+    assert sniff("  {\"a\": 1}") == .Json
+    assert sniff("[1, 2]") == .Json
+    assert sniff("[1, 2") == .Json
+    assert sniff("[table]\na = 1") == .Toml
+    assert sniff("[[a]]") == .Toml
+    assert sniff("a = 1") == .Toml
+    assert sniff("") == .Toml
+    assert sniff("true") == .Json
+}
+
+test "reports JSON errors with line and column" {
+    let r = process("{\n  \"a\": 1,\n  \"b\" 2\n}", "x.json", .Auto, opts())
+    assert !r.ok
+    assert r.message.starts_with("x.json:3:7: error: expected `:`")
+    assert r.message.contains("^")
+}
+
+test "reports TOML errors with line and column" {
+    let r = process("a = 1\nb =\n", "x.toml", .Auto, opts())
+    assert !r.ok
+    assert r.message.starts_with("x.toml:2:4: error:")
+}
+
+test "check mode names the detected format" {
+    let o = Options { check: true, ..opts() }
+    assert process("{\"a\":1}", "f", .Auto, o).message == "f: ok (json)"
+    assert process("a = 1", "f", .Auto, o).message == "f: ok (toml)"
+}
+
+test "formats TOML and keeps comments" {
+    let r = process("# head\nb=1   # inline\na   =2\n", "f.toml", .Toml, opts())
+    assert r.ok
+    assert r.output == "# head\nb = 1 # inline\na = 2\n"
+}
+
+test "converts in both directions through process" {
+    let o = Options { to: .Some(.Toml), ..opts() }
+    assert process("{\"a\":1}", "f", .Json, o).output == "a = 1\n"
+    let p = Options { to: .Some(.Json), style: JsonStyle { minify: true, ..JsonStyle {} }, ..opts() }
+    assert process("a = 1", "f", .Toml, p).output == "{\"a\":1}\n"
+}
+
+test "honours strict TOML 1.0" {
+    let o = Options { check: true, spec: .V1_0, ..opts() }
+    assert !process("a = 07:32\n", "f", .Toml, o).ok
+    assert process("a = 07:32\n", "f", .Toml, Options { check: true, ..opts() }).ok
+}
+
+test "parses command-line options" {
+    let args: Vec<str> = ["--to", "toml", "-m", "--indent", "4", "--sort-keys", "a.json", "b.json"]
+    match parse_args(args) {
+        .Ok(o) => {
+            assert o.to == .Some(.Toml)
+            assert o.style.minify
+            assert o.style.indent == 4
+            assert o.style.sort_keys
+            assert o.files.len() == 2
+        },
+        .Err(_) => { assert false },
+    }
+    let bad: Vec<str> = ["--from", "yaml"]
+    assert (try { parse_args(bad)?; false } catch { Fault { .. } => true })
+    let unk: Vec<str> = ["--nope"]
+    assert (try { parse_args(unk)?; false } catch { Fault { code, .. } => code == 2 })
+    let lit: Vec<str> = ["--", "--check"]
+    match parse_args(lit) {
+        .Ok(o) => { assert o.files.len() == 1 && o.files[0] == "--check" && !o.check },
+        .Err(_) => { assert false },
+    }
+}
+
+test "caret points at the column" {
+    assert caret("ab\ncd", 2, 2) == "  |\n2 | cd\n  |  ^"
+}

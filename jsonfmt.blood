@@ -1,0 +1,101 @@
+namespace jotfmt
+
+/// Options for rendering JSON text.
+@derive(Copy)
+pub struct JsonStyle {
+    pub indent: u64 = 2
+    pub tabs: bool = false
+    pub minify: bool = false
+    pub sort_keys: bool = false
+}
+
+/// A problem found while converting between JSON and TOML.
+pub struct ConvertError {
+    pub path: str
+    pub msg: str
+}
+
+fn unit(style: JsonStyle) -> str {
+    if style.tabs { "\t" } else { std.text.repeat(" ", style.indent) }
+}
+
+fn pad(mut out: std.bytes.Bytes, depth: u64, u: str) {
+    for _ in 0..depth { out.push_str(u) }
+}
+
+/// Order of object members: original order, or sorted by key (stable).
+fn member_order(keys: buf<str>, sort_keys: bool) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..keys.len() { idx.push(i) }
+    if sort_keys {
+        idx.sort_by { (a: u64, b: u64) -> std.Ordering =>
+            match std.text.cmp(keys[a], keys[b]) {
+                .Equal => a.cmp(b),
+                o => o,
+            }
+        }
+    }
+    idx
+}
+
+fn write_json(v: std.json.Value, style: JsonStyle, depth: u64, mut out: std.bytes.Bytes) {
+    let u = unit(style)
+    match v {
+        .Null => { out.push_str("null") },
+        .Bool { value } => { out.push_str(if value { "true" } else { "false" }) },
+        .Number { value } => { out.push_str(value.text) },
+        .Str { value } => { std.json.push_str(mut out, value) },
+        .List { items } => {
+            if items.len() == 0 {
+                out.push_str("[]")
+            } else {
+                out.push_str("[")
+                for i in 0..items.len() {
+                    if i > 0 { out.push_str(",") }
+                    if !style.minify {
+                        out.push_str("\n")
+                        pad(mut out, depth + 1, u)
+                    }
+                    write_json(items[i], style, depth + 1, mut out)
+                }
+                if !style.minify {
+                    out.push_str("\n")
+                    pad(mut out, depth, u)
+                }
+                out.push_str("]")
+            }
+        },
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push_str("{}")
+            } else {
+                let order = member_order(keys, style.sort_keys)
+                out.push_str("{")
+                for n in 0..order.len() {
+                    let i = order[n]
+                    if n > 0 { out.push_str(",") }
+                    if !style.minify {
+                        out.push_str("\n")
+                        pad(mut out, depth + 1, u)
+                    }
+                    std.json.push_str(mut out, keys[i])
+                    out.push_str(if style.minify { ":" } else { ": " })
+                    write_json(values[i], style, depth + 1, mut out)
+                }
+                if !style.minify {
+                    out.push_str("\n")
+                    pad(mut out, depth, u)
+                }
+                out.push_str("}")
+            }
+        },
+    }
+}
+
+/// Renders a JSON value in the requested style, ending with a newline.
+pub fn render_json(v: std.json.Value, style: JsonStyle) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    write_json(v, style, 0, mut out)
+    out.push_str("\n")
+    out.to_str()?
+}
