@@ -1,5 +1,7 @@
 # jotfmt
 
+[![CI](https://github.com/port1991/jotfmt/actions/workflows/ci.yml/badge.svg)](https://github.com/port1991/jotfmt/actions/workflows/ci.yml)
+
 Format, validate and convert JSON and TOML from one small command-line tool, with line:column diagnostics and CI-friendly check modes.
 
 jotfmt is an independent project by zatoshi.dev, built with the Blood programming language. It is not affiliated with or endorsed by the Blood project.
